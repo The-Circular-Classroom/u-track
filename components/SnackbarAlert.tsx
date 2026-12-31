@@ -2,12 +2,13 @@
 
 import React from 'react'
 import Snackbar from '@mui/material/Snackbar'
+import type { SnackbarCloseReason } from '@mui/material/Snackbar'
 import Alert from '@mui/material/Alert'
 
 interface SnackbarAlertProps {
   open: boolean
   autoHideDuration?: number
-  onClose: (event?: React.SyntheticEvent | Event, reason?: string) => void
+  onClose: (event?: React.SyntheticEvent<any> | Event | null, reason?: SnackbarCloseReason) => void
   message: string
   severity: 'success' | 'info' | 'warning' | 'error'
   icon?: React.ReactNode | boolean
