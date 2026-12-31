@@ -185,12 +185,24 @@ export async function proxy(request: NextRequest) {
     }
   }
 
-  // Attach user info to headers for downstream use
-  response.headers.set('x-user-id', user.id)
-  response.headers.set('x-user-role', role)
-  response.headers.set('x-user-force-password-change', String(forcePasswordChange))
+  // Attach user info to forwarded request headers for downstream route handlers
+  const requestHeaders = new Headers(request.headers)
+  requestHeaders.set('x-user-id', user.id)
+  requestHeaders.set('x-user-role', role)
+  requestHeaders.set('x-user-force-password-change', String(forcePasswordChange))
 
-  return response
+  const nextResponse = NextResponse.next({
+    request: {
+      headers: requestHeaders,
+    },
+  })
+
+  // Preserve any cookies set by Supabase during session validation/refresh
+  response.cookies.getAll().forEach((cookie) => {
+    nextResponse.cookies.set(cookie)
+  })
+
+  return nextResponse
 }
 
 export const config = {

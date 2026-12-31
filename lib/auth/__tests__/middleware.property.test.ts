@@ -26,12 +26,14 @@ vi.mock('next/server', () => {
     body: unknown
     _headers: Map<string, string>
     _redirectUrl: string | null
+    _cookies: Map<string, { name: string; value: string; [key: string]: unknown }>
 
     constructor(body?: unknown, init?: { status?: number; headers?: Record<string, string> }) {
       this.status = init?.status || 200
       this.body = body
       this._headers = new Map(Object.entries(init?.headers || {}))
       this._redirectUrl = null
+      this._cookies = new Map()
     }
 
     get headers() {
@@ -42,6 +44,20 @@ vi.mock('next/server', () => {
         },
         get(key: string) {
           return self._headers.get(key)
+        },
+      }
+    }
+
+    get cookies() {
+      const self = this
+      return {
+        getAll: () => Array.from(self._cookies.values()),
+        set: (cookieOrName: string | { name: string; value: string; [key: string]: unknown }, value?: string, options?: Record<string, unknown>) => {
+          if (typeof cookieOrName === 'string') {
+            self._cookies.set(cookieOrName, { name: cookieOrName, value: value ?? '', ...options })
+          } else {
+            self._cookies.set(cookieOrName.name, cookieOrName)
+          }
         },
       }
     }
@@ -72,12 +88,14 @@ vi.mock('next/server', () => {
     NextRequest: class MockNextRequest {
       url: string
       nextUrl: { pathname: string }
+      headers: Headers
       cookies: { getAll: () => [] }
 
       constructor(url: string) {
         this.url = url
         const urlObj = new URL(url)
         this.nextUrl = { pathname: urlObj.pathname }
+        this.headers = new Headers()
         const cookieStore: { name: string; value: string }[] = []
         this.cookies = {
           getAll: () => cookieStore,
@@ -321,9 +339,12 @@ describe('Feature: aws-to-vercel-supabase-migration, Property 4: JWT authenticat
 
           // Valid auth should forward the request (type = 'next')
           expect((response as any)._type).toBe('next')
-          // User context headers should be set
-          expect(response.headers.get('x-user-id')).toBe('user-uuid-123')
-          expect(response.headers.get('x-user-role')).toBe(role)
+          // User context headers should be forwarded on the request (not leaked on response)
+          const forwardedHeaders: Headers = (response as any)._request?.headers
+          expect(forwardedHeaders.get('x-user-id')).toBe('user-uuid-123')
+          expect(forwardedHeaders.get('x-user-role')).toBe(role)
+          expect(response.headers.get('x-user-id')).toBeUndefined()
+          expect(response.headers.get('x-user-role')).toBeUndefined()
         }
       ),
       { numRuns: 100 }
@@ -348,8 +369,11 @@ describe('Feature: aws-to-vercel-supabase-migration, Property 4: JWT authenticat
     const response = await proxy(request)
 
     expect((response as any)._type).toBe('next')
-    expect(response.headers.get('x-user-id')).toBe('user-uuid-temp')
-    expect(response.headers.get('x-user-force-password-change')).toBe('true')
+    const forwardedHeaders: Headers = (response as any)._request?.headers
+    expect(forwardedHeaders.get('x-user-id')).toBe('user-uuid-temp')
+    expect(forwardedHeaders.get('x-user-force-password-change')).toBe('true')
+    expect(response.headers.get('x-user-id')).toBeUndefined()
+    expect(response.headers.get('x-user-force-password-change')).toBeUndefined()
   })
 
   it('SHALL not call getUser for public paths (no auth check needed)', async () => {

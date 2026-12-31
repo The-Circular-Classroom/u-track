@@ -418,11 +418,10 @@ describe('Preservation Property Tests - Property 2: Backend API Routes and Auth 
   it('Property: Middleware attaches x-user-id and x-user-role headers for downstream use', () => {
     const middlewareSource = readFile('proxy.ts')
 
-    // Must set x-user-id header from user.id
-    expect(middlewareSource).toContain("response.headers.set('x-user-id', user.id)")
-
-    // Must set x-user-role header
-    expect(middlewareSource).toContain("response.headers.set('x-user-role', role)")
+    // Must forward x-user-id and x-user-role on request headers for downstream handlers
+    expect(middlewareSource).toContain("requestHeaders.set('x-user-id', user.id)")
+    expect(middlewareSource).toContain("requestHeaders.set('x-user-role', role)")
+    expect(middlewareSource).toContain('headers: requestHeaders')
 
     // Role must be resolved from the users table (with app_metadata fallback)
     expect(middlewareSource).toContain("supabase_auth_id")
