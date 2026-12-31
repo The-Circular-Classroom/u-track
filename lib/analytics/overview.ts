@@ -11,6 +11,8 @@
  */
 
 import { PrismaClient } from '@/lib/prisma/generated/client/client'
+import { getSingaporeCalendarYear, getSingaporeCalendarYearRange } from '@/lib/date/singapore'
+import { getInventoryGroup, isCurrentInventoryGroup } from '@/lib/inventory/metrics'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -36,7 +38,7 @@ export interface PlatformOverview {
 
 /**
  * Retrieves school-level overview statistics:
- * - Total inventory item count (sum of balances with quantity > 0)
+ * - Current inventory item count (recognized on-hand groups only)
  * - Item counts grouped by status
  * - Item counts grouped by storage location
  *
@@ -54,7 +56,7 @@ export async function getSchoolOverview(
     select: { id: true, schoolName: true },
   })
 
-  // Get inventory balances for items belonging to this school
+  // Terminal, waste, and unsupported status/location combinations are not current stock.
   const balances = await prisma.inventoryBalance.findMany({
     where: {
       quantity: { gt: 0 },
@@ -72,6 +74,9 @@ export async function getSchoolOverview(
   const byStorageLocation: Record<string, number> = {}
 
   for (const balance of balances) {
+    const group = getInventoryGroup(balance.itemStatus, balance.storedAt)
+    if (!isCurrentInventoryGroup(group)) continue
+
     const qty = balance.quantity
     totalItems += qty
 
@@ -96,8 +101,8 @@ export async function getSchoolOverview(
 // ─── Platform Overview ────────────────────────────────────────────────────────
 
 /**
- * Retrieves platform-wide overview statistics:
- * - Total inventory count with estimated weight
+ * Retrieves platform-wide current-stock statistics:
+ * - Current inventory count with estimated weight
  * - Inventory distribution by school
  * - Inventory distribution by category (with weight)
  * - Yearly donation and disposal trends
@@ -158,17 +163,21 @@ async function getInventoryBySchool(
       quantity: true,
       itemType: {
         select: {
+          // Used to distinguish current stock from terminal/waste balances.
           school: {
             select: { id: true, schoolName: true },
           },
         },
       },
+      itemStatus: true,
+      storedAt: true,
     },
   })
 
   const schoolMap: Record<number, { schoolId: number; schoolName: string; count: number }> = {}
 
   for (const balance of balances) {
+    if (!isCurrentInventoryGroup(getInventoryGroup(balance.itemStatus, balance.storedAt))) continue
     const school = balance.itemType?.school
     if (!school) continue
 
@@ -202,12 +211,15 @@ async function getInventoryByCategory(
           },
         },
       },
+      itemStatus: true,
+      storedAt: true,
     },
   })
 
   const categoryMap: Record<number, { categoryId: number; categoryName: string; count: number; weightKg: number }> = {}
 
   for (const balance of balances) {
+    if (!isCurrentInventoryGroup(getInventoryGroup(balance.itemStatus, balance.storedAt))) continue
     const category = balance.itemType?.category
     if (!category) continue
 
@@ -238,13 +250,16 @@ async function getInventoryByCategory(
 async function getYearlyTrends(
   prisma: PrismaClient
 ): Promise<Array<{ year: number; donationsIn: number; disposed: number }>> {
-  const currentYear = new Date().getFullYear()
+  const currentYear = getSingaporeCalendarYear()
   const startYear = currentYear - 4 // Last 5 years including current
 
+  const { start } = getSingaporeCalendarYearRange(startYear)
+  const { end } = getSingaporeCalendarYearRange(currentYear)
   const transactions = await prisma.transaction.findMany({
     where: {
       transactionDate: {
-        gte: new Date(Date.UTC(startYear, 0, 1)),
+        gte: start,
+        lt: end,
       },
       transactionType: { in: ['DonationIn', 'Disposal'] },
     },
@@ -262,7 +277,7 @@ async function getYearlyTrends(
   }
 
   for (const tx of transactions) {
-    const year = new Date(tx.transactionDate).getUTCFullYear()
+    const year = getSingaporeCalendarYear(tx.transactionDate)
     if (!yearMap[year]) continue
 
     const qty = tx.quantity ?? 0
@@ -283,6 +298,7 @@ async function getDriveParticipation(
   prisma: PrismaClient
 ): Promise<Array<{ driveId: number; driveName: string; totalDonations: number }>> {
   const drives = await prisma.donationDrive.findMany({
+    where: { school: { isCooperating: true } },
     select: {
       id: true,
       driveName: true,
@@ -313,6 +329,7 @@ async function getRepurposeMaterialByColour(
   const balances = await prisma.inventoryBalance.findMany({
     where: {
       itemStatus: 'ForRepurpose',
+      storedAt: 'TCC',
       quantity: { gt: 0 },
     },
     select: {

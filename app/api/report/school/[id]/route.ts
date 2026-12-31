@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth/roles'
+import { canAccessSchool, getRequestActor } from '@/lib/auth/request-context'
+import { getSingaporeCalendarYear, getSingaporeCalendarYearRange } from '@/lib/date/singapore'
 import { prisma } from '@/lib/prisma/client'
 import PDFDocument from 'pdfkit'
 import { createApiLogger } from '@/lib/logger'
@@ -22,12 +24,12 @@ interface RouteParams {
  */
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const logger = createApiLogger('GET /api/report/school/[id]')
-  const role = request.headers.get('x-user-role')
+  const actor = getRequestActor(request)
   const { id } = await params
-  logger.info('Request received', { id, role })
+  logger.info('Request received', { id, role: actor?.role })
 
-  if (!requireRole(role, 'SchoolStaff')) {
-    logger.warn('Forbidden: SchoolStaff role required', { role })
+  if (!actor || !requireRole(actor.role, 'SchoolStaff')) {
+    logger.warn('Forbidden: SchoolStaff role required', { role: actor?.role })
     return NextResponse.json(
       { error: 'forbidden', message: 'SchoolStaff access required' },
       { status: 403 }
@@ -42,10 +44,16 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       { status: 400 }
     )
   }
+  if (!canAccessSchool(actor, schoolId)) {
+    return NextResponse.json(
+      { error: 'forbidden', message: 'You can only download reports for your assigned school' },
+      { status: 403 }
+    )
+  }
 
   const { searchParams } = new URL(request.url)
   const yearParam = searchParams.get('year')
-  const year = yearParam ? parseInt(yearParam, 10) : new Date().getFullYear()
+  const year = yearParam ? parseInt(yearParam, 10) : getSingaporeCalendarYear()
 
   if (isNaN(year) || year < 1) {
     logger.warn('Invalid year parameter', { yearParam })
@@ -260,8 +268,7 @@ interface SchoolRanking {
 }
 
 async function fetchSchoolRankings(year: number): Promise<SchoolRanking[]> {
-  const start = new Date(Date.UTC(year, 0, 1))
-  const end = new Date(Date.UTC(year + 1, 0, 1))
+  const { start, end } = getSingaporeCalendarYearRange(year)
 
   const transactions = await prisma.transaction.findMany({
     where: {

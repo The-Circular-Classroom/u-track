@@ -1,6 +1,8 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma/client'
 import { createApiLogger } from '@/lib/logger'
+import { getRequestActor } from '@/lib/auth/request-context'
+import { requireRole } from '@/lib/auth/roles'
 
 /**
  * GET /api/schools - Fetch all schools ordered by name.
@@ -8,13 +10,25 @@ import { createApiLogger } from '@/lib/logger'
  * Accessible to any authenticated user (middleware enforces auth).
  * Requirements: 2.8, 3.1
  */
-export async function GET() {
+export async function GET(request: NextRequest) {
   const logger = createApiLogger('GET /api/schools');
+  const actor = getRequestActor(request)
+  if (!actor || !requireRole(actor.role, 'Parent')) {
+    return NextResponse.json(
+      { error: 'unauthorized', message: 'Authentication required' },
+      { status: 401 }
+    )
+  }
+
   try {
     logger.info('Request received');
     logger.debug('Querying Prisma for schools');
 
     const schools = await prisma.school.findMany({
+      where: {
+        isCooperating: true,
+        ...(actor.role === 'Admin' ? {} : { id: actor.schoolId ?? -1 }),
+      },
       orderBy: { schoolName: 'asc' },
     })
 

@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth/roles'
 import { prisma } from '@/lib/prisma/client'
+import { getInventoryGroup } from '@/lib/inventory/metrics'
 
 export async function GET(request: NextRequest) {
   const role = request.headers.get('x-user-role')
-  if (!requireRole(role, 'SchoolStaff')) {
+  if (!requireRole(role, 'Admin')) {
     return NextResponse.json(
-      { error: 'forbidden', message: 'SchoolStaff access required' },
+      { error: 'forbidden', message: 'Admin access required' },
       { status: 403 }
     )
   }
@@ -44,20 +45,13 @@ export async function GET(request: NextRequest) {
       const qty = balance.quantity ?? 0
       const categoryWeight = Number(balance.itemType?.category?.weightKg || 0)
       const weightKg = categoryWeight * qty
-      const status = balance.itemStatus
+      const group = getInventoryGroup(balance.itemStatus, balance.storedAt)
+      if (!group) continue
 
       totals.totalPieces += qty
       totals.totalWeightKg += weightKg
 
-      if (status === 'GeneralOffice' && balance.storedAt === 'School') {
-        totals.schoolStock += qty
-      } else if (status === 'ForSale' && balance.storedAt === 'School') {
-        totals.psg += qty
-      } else if (status === 'ForRepurpose' && balance.storedAt === 'TCC') {
-        totals.repurposing += qty
-      } else if (status === 'Disposed' && balance.storedAt === 'Exited') {
-        totals.waste += qty
-      }
+      totals[group] += qty
     }
 
     totals.totalWeightKg = Number(totals.totalWeightKg.toFixed(3))

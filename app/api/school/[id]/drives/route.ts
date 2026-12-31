@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth/roles'
+import { canAccessSchool, getRequestActor } from '@/lib/auth/request-context'
 import { prisma } from '@/lib/prisma/client'
 import { createApiLogger } from '@/lib/logger'
 
@@ -9,10 +10,10 @@ interface RouteParams {
 
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const logger = createApiLogger('GET /api/school/[id]/drives')
-  const role = request.headers.get('x-user-role')
+  const actor = getRequestActor(request)
   const { id: schoolIdRaw } = await params
 
-  if (!requireRole(role, 'PsgVolunteer')) {
+  if (!actor || !requireRole(actor.role, 'PsgVolunteer')) {
     return NextResponse.json(
       { error: 'forbidden', message: 'PsgVolunteer access required' },
       { status: 403 }
@@ -24,6 +25,12 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     return NextResponse.json(
       { error: 'invalid_id', message: 'School ID must be a valid integer' },
       { status: 400 }
+    )
+  }
+  if (!canAccessSchool(actor, schoolId)) {
+    return NextResponse.json(
+      { error: 'forbidden', message: 'You can only access drives for your assigned school' },
+      { status: 403 }
     )
   }
 

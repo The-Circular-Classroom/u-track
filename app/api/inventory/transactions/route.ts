@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth/roles'
+import { getRequestActor, requestedSchoolScope } from '@/lib/auth/request-context'
 import { prisma } from '@/lib/prisma/client'
 import { clampPageSize } from '@/lib/pagination'
 import { isValidTransition, type ItemStatus } from '@/lib/inventory/transactions'
-import { updateInventoryBalance, type StorageLocation } from '@/lib/inventory/balance'
+import { updateInventoryBalanceInTransaction, type StorageLocation } from '@/lib/inventory/balance'
 
 /**
  * GET /api/inventory/transactions - List transactions with pagination.
@@ -11,8 +12,8 @@ import { updateInventoryBalance, type StorageLocation } from '@/lib/inventory/ba
  * Query params: page, limit, schoolId, transactionType
  */
 export async function GET(request: NextRequest) {
-  const role = request.headers.get('x-user-role')
-  if (!requireRole(role, 'PsgVolunteer')) {
+  const actor = getRequestActor(request)
+  if (!actor || !requireRole(actor.role, 'PsgVolunteer')) {
     return NextResponse.json(
       { error: 'forbidden', message: 'PsgVolunteer access required' },
       { status: 403 }
@@ -23,14 +24,27 @@ export async function GET(request: NextRequest) {
   const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1)
   const rawLimit = parseInt(searchParams.get('limit') || '', 10)
   const limit = clampPageSize(isNaN(rawLimit) ? null : rawLimit)
-  const schoolId = searchParams.get('schoolId')
-    ? parseInt(searchParams.get('schoolId')!, 10)
-    : undefined
+  const schoolIdParam = searchParams.get('schoolId')
+  const requestedSchoolId = schoolIdParam ? Number(schoolIdParam) : undefined
+  if (schoolIdParam && (!Number.isSafeInteger(requestedSchoolId) || requestedSchoolId! < 1)) {
+    return NextResponse.json(
+      { error: 'validation_error', message: 'schoolId must be a positive integer' },
+      { status: 400 }
+    )
+  }
+  const scope = requestedSchoolScope(actor, requestedSchoolId)
+  if (!scope.allowed) {
+    return NextResponse.json(
+      { error: 'forbidden', message: 'You can only access transactions for your assigned school' },
+      { status: 403 }
+    )
+  }
+  const schoolId = scope.schoolId
   const transactionType = searchParams.get('transactionType') || undefined
 
   const where: Record<string, unknown> = {}
 
-  if (schoolId) {
+  if (schoolId !== undefined) {
     where.itemType = { schoolId }
   }
 
@@ -82,8 +96,8 @@ export async function GET(request: NextRequest) {
  * Requirements: 8.3, 8.5, 8.6, 8.7
  */
 export async function POST(request: NextRequest) {
-  const role = request.headers.get('x-user-role')
-  if (!requireRole(role, 'PsgVolunteer')) {
+  const actor = getRequestActor(request)
+  if (!actor || !requireRole(actor.role, 'PsgVolunteer')) {
     return NextResponse.json(
       { error: 'forbidden', message: 'PsgVolunteer access required' },
       { status: 403 }
@@ -100,7 +114,6 @@ export async function POST(request: NextRequest) {
     quantity?: number
     transactionType?: string
     donationDriveId?: number | null
-    userId?: number
     remarks?: string | null
   }
   try {
@@ -119,25 +132,18 @@ export async function POST(request: NextRequest) {
     toStoredAt,
     quantity,
     transactionType,
-    userId,
   } = body
 
-  let effectiveUserId = userId
-  if (!effectiveUserId) {
-    const headerUserId = request.headers.get('x-user-id')
-    if (headerUserId) {
-      const user = await prisma.user.findUnique({
-        where: { supabaseAuthId: headerUserId },
-        select: { id: true },
-      })
-      if (user) {
-        effectiveUserId = user.id
-      }
-    }
-  }
+  const effectiveUserId = actor.databaseUserId
 
   // Validate required fields
-  if (!itemTypeId || !sizeOptionId || !toStatus || !toStoredAt || !quantity || !transactionType || !effectiveUserId) {
+  if (
+    !Number.isSafeInteger(itemTypeId) || itemTypeId! < 1 ||
+    !Number.isSafeInteger(sizeOptionId) || sizeOptionId! < 1 ||
+    !toStatus || !toStoredAt ||
+    !Number.isSafeInteger(quantity) || quantity! < 1 ||
+    !transactionType || !effectiveUserId
+  ) {
     return NextResponse.json(
       {
         error: 'missing_field',
@@ -214,18 +220,110 @@ export async function POST(request: NextRequest) {
     )
   }
 
-  // Atomic balance update (Requirement 8.5, 8.6)
-  const balanceResult = await updateInventoryBalance(prisma, {
-    itemTypeId,
-    sizeOptionId,
-    fromStatus: fromStatus ?? undefined,
-    toStatus: toStatus as ItemStatus,
-    fromStoredAt: fromStoredAt ?? undefined,
-    toStoredAt: toStoredAt as StorageLocation,
-    quantity,
+  const itemType = await prisma.itemType.findUnique({
+    where: { id: itemTypeId! },
+    select: { id: true, schoolId: true, sizeCategoryId: true },
   })
+  if (!itemType) {
+    return NextResponse.json(
+      { error: 'invalid_reference', message: 'Item type does not exist' },
+      { status: 400 }
+    )
+  }
+  if (actor.role !== 'Admin' && actor.schoolId !== itemType.schoolId) {
+    return NextResponse.json(
+      { error: 'forbidden', message: 'You can only update inventory for your assigned school' },
+      { status: 403 }
+    )
+  }
 
-  if (!balanceResult.success) {
+  const sizeOption = await prisma.sizeOption.findUnique({
+    where: { id: sizeOptionId! },
+    select: { id: true, sizeCategoryId: true },
+  })
+  if (!sizeOption || sizeOption.sizeCategoryId !== itemType.sizeCategoryId) {
+    return NextResponse.json(
+      { error: 'invalid_reference', message: 'Size option does not belong to this item type' },
+      { status: 400 }
+    )
+  }
+
+  const donationDriveId = body.donationDriveId ?? null
+  if (donationDriveId !== null) {
+    if (!Number.isSafeInteger(donationDriveId) || donationDriveId < 1) {
+      return NextResponse.json(
+        { error: 'invalid_reference', message: 'Donation drive ID must be a positive integer' },
+        { status: 400 }
+      )
+    }
+    const drive = await prisma.donationDrive.findUnique({
+      where: { id: donationDriveId },
+      select: { schoolId: true },
+    })
+    if (!drive || drive.schoolId !== itemType.schoolId) {
+      return NextResponse.json(
+        { error: 'invalid_reference', message: 'Donation drive does not belong to this item type school' },
+        { status: 400 }
+      )
+    }
+  }
+
+  let transaction: Awaited<ReturnType<typeof prisma.transaction.create>> | null = null
+  let balanceResult: Awaited<ReturnType<typeof updateInventoryBalanceInTransaction>> | null = null
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const updatedBalance = await updateInventoryBalanceInTransaction(tx, {
+        itemTypeId: itemTypeId!,
+        sizeOptionId: sizeOptionId!,
+        fromStatus: fromStatus ?? undefined,
+        toStatus: toStatus as ItemStatus,
+        fromStoredAt: fromStoredAt ?? undefined,
+        toStoredAt: toStoredAt as StorageLocation,
+        quantity: quantity!,
+      })
+      if (!updatedBalance.success) {
+        return { balance: updatedBalance, transaction: null }
+      }
+
+      const createdTransaction = await tx.transaction.create({
+        data: {
+          itemTypeId: itemTypeId!,
+          sizeOptionId: sizeOptionId!,
+          fromStatus: fromStatus ? (fromStatus as ItemStatus) : null,
+          toStatus: toStatus as ItemStatus,
+          fromStoredAt: fromStoredAt ? (fromStoredAt as StorageLocation) : null,
+          toStoredAt: toStoredAt as StorageLocation,
+          quantity: quantity!,
+          transactionType: transactionType as 'DonationIn' | 'Transfer' | 'StatusChange' | 'Sale' | 'Repurposing' | 'Disposal',
+          donationDriveId,
+          userId: effectiveUserId,
+          remarks: body.remarks ?? null,
+        },
+        include: {
+          itemType: { select: { id: true } },
+          sizeOption: { select: { id: true, sizeName: true } },
+        },
+      })
+
+      return { balance: updatedBalance, transaction: createdTransaction }
+    })
+    balanceResult = result.balance
+    transaction = result.transaction
+  } catch (error: unknown) {
+    const prismaError = error as { code?: string }
+    if (prismaError.code === 'P2003') {
+      return NextResponse.json(
+        { error: 'invalid_reference', message: 'One or more referenced entities do not exist' },
+        { status: 400 }
+      )
+    }
+    return NextResponse.json(
+      { error: 'database_error', message: 'Failed to create transaction and update inventory' },
+      { status: 500 }
+    )
+  }
+
+  if (!balanceResult?.success) {
     return NextResponse.json(
       {
         error: 'balance_underflow',
@@ -236,40 +334,5 @@ export async function POST(request: NextRequest) {
     )
   }
 
-  // Create the transaction record
-  try {
-    const transaction = await prisma.transaction.create({
-      data: {
-        itemTypeId,
-        sizeOptionId,
-        fromStatus: fromStatus ? (fromStatus as ItemStatus) : null,
-        toStatus: toStatus as ItemStatus,
-        fromStoredAt: fromStoredAt ? (fromStoredAt as StorageLocation) : null,
-        toStoredAt: toStoredAt as StorageLocation,
-        quantity,
-        transactionType: transactionType as 'DonationIn' | 'Transfer' | 'StatusChange' | 'Sale' | 'Repurposing' | 'Disposal',
-        donationDriveId: body.donationDriveId ?? null,
-        userId: effectiveUserId,
-        remarks: body.remarks ?? null,
-      },
-      include: {
-        itemType: { select: { id: true } },
-        sizeOption: { select: { id: true, sizeName: true } },
-      },
-    })
-
-    return NextResponse.json({ transaction }, { status: 201 })
-  } catch (error: unknown) {
-    const prismaError = error as { code?: string }
-    if (prismaError.code === 'P2003') {
-      return NextResponse.json(
-        { error: 'invalid_reference', message: 'One or more referenced entities do not exist' },
-        { status: 400 }
-      )
-    }
-    return NextResponse.json(
-      { error: 'database_error', message: 'Failed to create transaction' },
-      { status: 500 }
-    )
-  }
+  return NextResponse.json({ transaction }, { status: 201 })
 }

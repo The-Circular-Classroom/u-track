@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma/client'
 import { requireRole } from '@/lib/auth/roles'
+import { canAccessSchool, getRequestActor } from '@/lib/auth/request-context'
 import { createApiLogger } from '@/lib/logger'
 import { resolveSchoolLogoUrl } from '@/lib/school/logo'
 
@@ -14,13 +15,13 @@ interface RouteParams {
  */
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const logger = createApiLogger('GET /api/school/[id]/profile')
-  const role = request.headers.get('x-user-role')
+  const actor = getRequestActor(request)
   const { id } = await params
 
-  logger.info('Request received', { id, role })
+  logger.info('Request received', { id, role: actor?.role })
 
-  if (!requireRole(role, 'PsgVolunteer')) {
-    logger.warn('Forbidden: insufficient role', { role })
+  if (!actor || !requireRole(actor.role, 'PsgVolunteer')) {
+    logger.warn('Forbidden: insufficient role', { role: actor?.role })
     return NextResponse.json(
       { error: 'forbidden', message: 'PSG Volunteer or above access required' },
       { status: 403 }
@@ -33,6 +34,12 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     return NextResponse.json(
       { error: 'invalid_id', message: 'School ID must be a valid integer' },
       { status: 400 }
+    )
+  }
+  if (!canAccessSchool(actor, schoolId)) {
+    return NextResponse.json(
+      { error: 'forbidden', message: 'You can only access your assigned school profile' },
+      { status: 403 }
     )
   }
 

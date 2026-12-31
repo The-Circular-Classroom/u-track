@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth/roles'
+import { canAccessSchool, getRequestActor } from '@/lib/auth/request-context'
+import { getInventoryGroup } from '@/lib/inventory/metrics'
+import { getCategoryOrder } from '@/utils/categoryOrder'
 import { prisma } from '@/lib/prisma/client'
 import { createApiLogger } from '@/lib/logger'
 
@@ -7,18 +10,12 @@ interface RouteParams {
   params: Promise<{ id: string }>
 }
 
-const CATEGORY_ORDER = [
-  'Uniform Shirt', 'Uniform Shorts', 'Uniform Pants',
-  'Uniform Skirt', 'Skort', 'Pinafore', 'Polo Shirt',
-  'PE Shirt', 'PE Shorts', 'House Shirt', 'Tie', 'Belt'
-]
-
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const logger = createApiLogger('GET /api/school/[id]/inventory-by-item')
-  const role = request.headers.get('x-user-role')
+  const actor = getRequestActor(request)
   const { id: schoolIdRaw } = await params
 
-  if (!requireRole(role, 'PsgVolunteer')) {
+  if (!actor || !requireRole(actor.role, 'PsgVolunteer')) {
     return NextResponse.json(
       { error: 'forbidden', message: 'PsgVolunteer access required' },
       { status: 403 }
@@ -26,16 +23,28 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
   }
 
   const isAll = schoolIdRaw === 'all'
-  const schoolId = isAll ? undefined : parseInt(schoolIdRaw, 10)
-  if (!isAll && isNaN(schoolId!)) {
+  const schoolId = isAll ? undefined : Number(schoolIdRaw)
+  if (!isAll && (!Number.isSafeInteger(schoolId) || schoolId! < 1)) {
     return NextResponse.json(
       { error: 'invalid_id', message: 'School ID must be a valid integer' },
       { status: 400 }
     )
   }
 
-  const { searchParams } = new URL(request.url)
-  const isAdmin = searchParams.get('isAdmin') === 'true' || role === 'Admin'
+  if (isAll && actor.role !== 'Admin') {
+    return NextResponse.json(
+      { error: 'forbidden', message: 'All Schools inventory is Admin-only' },
+      { status: 403 }
+    )
+  }
+  if (!isAll && !canAccessSchool(actor, schoolId!)) {
+    return NextResponse.json(
+      { error: 'forbidden', message: 'You can only access inventory for your assigned school' },
+      { status: 403 }
+    )
+  }
+
+  const isAdmin = actor.role === 'Admin'
 
   try {
     const balances = await prisma.inventoryBalance.findMany({
@@ -64,13 +73,9 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       const qty = balance.quantity ?? 0
       const status = balance.itemStatus
 
-      let group = ''
-      if (status === 'GeneralOffice' && balance.storedAt === 'School') group = 'schoolStock'
-      else if (status === 'ForSale' && balance.storedAt === 'School') group = 'psg'
-      else if (status === 'ForRepurpose' && balance.storedAt === 'TCC') group = 'repurposing'
-      else if (status === 'Disposed' && balance.storedAt === 'Exited') group = 'waste'
+      const group = getInventoryGroup(status, balance.storedAt)
 
-      if (!isAdmin && (group === 'repurposing' || group === 'waste')) continue
+      if (!group || (!isAdmin && (group === 'repurposing' || group === 'waste'))) continue
 
       if (!itemMap[itemType.id]) {
         itemMap[itemType.id] = {
@@ -129,12 +134,8 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
         estimatedWeightKg: Number((item.totalPieces * item.weightKg).toFixed(3))
       }))
       .sort((a: any, b: any) => {
-        const ai = CATEGORY_ORDER.indexOf(a.categoryName)
-        const bi = CATEGORY_ORDER.indexOf(b.categoryName)
-        if (ai === -1 && bi === -1) return a.categoryName.localeCompare(b.categoryName)
-        if (ai === -1) return 1
-        if (bi === -1) return -1
-        return ai - bi
+        const orderDiff = getCategoryOrder(a.categoryName) - getCategoryOrder(b.categoryName)
+        return orderDiff || a.categoryName.localeCompare(b.categoryName)
       })
 
     return NextResponse.json({

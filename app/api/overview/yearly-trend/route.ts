@@ -1,18 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth/roles'
 import { prisma } from '@/lib/prisma/client'
+import { getSingaporeCalendarYear, getSingaporeCalendarYearRange } from '@/lib/date/singapore'
 
 export async function GET(request: NextRequest) {
   const role = request.headers.get('x-user-role')
-  if (!requireRole(role, 'SchoolStaff')) {
+  if (!requireRole(role, 'Admin')) {
     return NextResponse.json(
-      { error: 'forbidden', message: 'SchoolStaff access required' },
+      { error: 'forbidden', message: 'Admin access required' },
       { status: 403 }
     )
   }
 
   const { searchParams } = new URL(request.url)
-  const currentYear = new Date().getFullYear()
+  const currentYear = getSingaporeCalendarYear()
   const startYear = parseInt(searchParams.get('startYear') || '', 10) || (currentYear - 5)
   const endYear = parseInt(searchParams.get('endYear') || '', 10) || currentYear
 
@@ -24,11 +25,13 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    const { start } = getSingaporeCalendarYearRange(startYear)
+    const { end } = getSingaporeCalendarYearRange(endYear)
     const transactions = await prisma.transaction.findMany({
       where: {
         transactionDate: {
-          gte: new Date(Date.UTC(startYear, 0, 1)),
-          lt: new Date(Date.UTC(endYear + 1, 0, 1))
+          gte: start,
+          lt: end
         },
         transactionType: { in: ['DonationIn', 'Sale', 'Repurposing', 'Disposal'] }
       },
@@ -57,7 +60,7 @@ export async function GET(request: NextRequest) {
     }
 
     for (const tx of transactions) {
-      const year = new Date(tx.transactionDate).getUTCFullYear()
+      const year = getSingaporeCalendarYear(tx.transactionDate)
       if (!yearMap[year]) continue
 
       const qty = tx.quantity ?? 0

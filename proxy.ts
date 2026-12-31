@@ -1,6 +1,6 @@
 import { createServerClient, type CookieOptions } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
-import { requireRole, type UserRole } from '@/lib/auth/roles'
+import { isValidRole, requireRole, type UserRole } from '@/lib/auth/roles'
 
 const PUBLIC_PATHS = [
   '/auth/login',
@@ -113,9 +113,18 @@ export async function proxy(request: NextRequest) {
     }
   }
 
-  // Look up the user's role from the users table (canonical source)
-  // Use the service role key to bypass RLS policies on the users table
+  // Resolve authorization only from the canonical database user record.
   let role = 'Parent'
+  let dbUser: {
+    id: number
+    role: string
+    school_id: number | null
+    is_active: boolean
+    email: string
+    first_name: string | null
+    last_name: string | null
+    full_name: string | null
+  } | null = null
   try {
     const { createClient } = await import('@supabase/supabase-js')
     const adminClient = createClient(
@@ -123,11 +132,11 @@ export async function proxy(request: NextRequest) {
       process.env.SUPABASE_SECRET_KEY!,
       { auth: { persistSession: false } }
     )
-    const { data: dbUser, error: dbError } = await adminClient
+    const { data, error: dbError } = await adminClient
       .from('users')
-      .select('role')
+      .select('id, role, school_id, is_active, email, first_name, last_name, full_name')
       .eq('supabase_auth_id', user.id)
-      .single()
+      .maybeSingle()
 
     if (dbError) {
       console.error('[proxy] Role lookup failed:', JSON.stringify({
@@ -137,28 +146,37 @@ export async function proxy(request: NextRequest) {
         details: dbError.details,
         hint: dbError.hint,
       }))
-      // Fallback to app_metadata
-      role = user.app_metadata?.role || 'Parent'
-    } else if (dbUser?.role) {
-      // DB stores enum values like 'admin', 'school_staff', 'parent', 'psg_volunteer'
-      // Map them to the application role names
-      const roleMap: Record<string, string> = {
-        admin: 'Admin',
-        school_staff: 'SchoolStaff',
-        parent: 'Parent',
-        psg_volunteer: 'PsgVolunteer',
-      }
-      role = roleMap[dbUser.role] || dbUser.role
-      console.log('[proxy] Role resolved:', JSON.stringify({ userId: user.id, dbRole: dbUser.role, mappedRole: role }))
-    } else {
-      console.warn('[proxy] No role found in DB for user:', user.id)
-      role = user.app_metadata?.role || 'Parent'
+      return new NextResponse('Authorization service unavailable', { status: 503 })
     }
+
+    dbUser = data
   } catch (err) {
     console.error('[proxy] Role lookup exception:', err instanceof Error ? err.message : String(err))
-    // Fallback to app_metadata if DB lookup fails
-    role = user.app_metadata?.role || 'Parent'
+    return new NextResponse('Authorization service unavailable', { status: 503 })
   }
+
+  if (!dbUser || !dbUser.is_active) {
+    if (pathname.startsWith('/api/')) {
+      return NextResponse.json(
+        { error: 'forbidden', message: 'An active user account is required' },
+        { status: 403 }
+      )
+    }
+    return NextResponse.redirect(new URL('/auth/login', request.url))
+  }
+
+  const roleMap: Record<string, UserRole> = {
+    admin: 'Admin',
+    school_staff: 'SchoolStaff',
+    parent: 'Parent',
+    psg_volunteer: 'PsgVolunteer',
+  }
+  const databaseRole = roleMap[dbUser.role] ?? dbUser.role
+  if (!isValidRole(databaseRole)) {
+    console.error('[proxy] Unsupported database role:', dbUser.role)
+    return new NextResponse('Authorization role is invalid', { status: 403 })
+  }
+  role = databaseRole
 
   // Page-level Role Authorization (RBAC)
   if (!pathname.startsWith('/api/')) {
@@ -189,6 +207,14 @@ export async function proxy(request: NextRequest) {
   const requestHeaders = new Headers(request.headers)
   requestHeaders.set('x-user-id', user.id)
   requestHeaders.set('x-user-role', role)
+  requestHeaders.set('x-user-db-id', String(dbUser.id))
+  requestHeaders.set('x-user-school-id', dbUser.school_id ? String(dbUser.school_id) : '')
+  requestHeaders.set('x-user-email', dbUser.email)
+  requestHeaders.set(
+    'x-user-name',
+    dbUser.full_name || [dbUser.first_name, dbUser.last_name].filter(Boolean).join(' ')
+  )
+  requestHeaders.set('x-user-active', 'true')
   requestHeaders.set('x-user-force-password-change', String(forcePasswordChange))
 
   const nextResponse = NextResponse.next({

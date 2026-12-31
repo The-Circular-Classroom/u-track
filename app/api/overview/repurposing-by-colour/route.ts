@@ -4,9 +4,9 @@ import { prisma } from '@/lib/prisma/client'
 
 export async function GET(request: NextRequest) {
   const role = request.headers.get('x-user-role')
-  if (!requireRole(role, 'SchoolStaff')) {
+  if (!requireRole(role, 'Admin')) {
     return NextResponse.json(
-      { error: 'forbidden', message: 'SchoolStaff access required' },
+      { error: 'forbidden', message: 'Admin access required' },
       { status: 403 }
     )
   }
@@ -15,6 +15,7 @@ export async function GET(request: NextRequest) {
     const balances = await prisma.inventoryBalance.findMany({
       where: {
         itemStatus: 'ForRepurpose',
+        storedAt: 'TCC',
         quantity: { gt: 0 }
       },
       select: {

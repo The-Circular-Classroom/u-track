@@ -5,7 +5,7 @@
  * Uses Prisma $transaction for atomicity and validates that balances never go below zero.
  */
 
-import { PrismaClient } from '@/lib/prisma/generated/client/client'
+import { Prisma, PrismaClient } from '@/lib/prisma/generated/client/client'
 import type { ItemStatus } from './transactions'
 
 export type StorageLocation = 'School' | 'TCC' | 'Exited'
@@ -61,75 +61,80 @@ export async function updateInventoryBalance(
   prisma: PrismaClient,
   params: BalanceUpdateParams
 ): Promise<BalanceResult> {
+  return prisma.$transaction((tx) => updateInventoryBalanceInTransaction(tx, params))
+}
+
+export async function updateInventoryBalanceInTransaction(
+  tx: Prisma.TransactionClient,
+  params: BalanceUpdateParams
+): Promise<BalanceResult> {
   const { itemTypeId, sizeOptionId, fromStatus, toStatus, fromStoredAt, toStoredAt, quantity } = params
 
-  return prisma.$transaction(async (tx) => {
-    // If there's a fromStatus, we need to decrement the source balance
-    if (fromStatus && fromStoredAt) {
-      const sourceBalance = await tx.inventoryBalance.findUnique({
-        where: {
-          itemTypeId_sizeOptionId_itemStatus_storedAt: {
-            itemTypeId,
-            sizeOptionId,
-            itemStatus: fromStatus,
-            storedAt: fromStoredAt,
-          },
-        },
-      })
-
-      const currentQuantity = sourceBalance?.quantity ?? 0
-
-      if (!validateBalanceUpdate(currentQuantity, quantity)) {
-        return {
-          success: false as const,
-          error: {
-            type: 'balance_underflow' as const,
-            itemTypeId,
-            sizeOptionId,
-            currentQuantity,
-            requestedQuantity: quantity,
-          },
-        }
-      }
-
-      // Decrement the source balance
-      await tx.inventoryBalance.update({
-        where: {
-          itemTypeId_sizeOptionId_itemStatus_storedAt: {
-            itemTypeId,
-            sizeOptionId,
-            itemStatus: fromStatus,
-            storedAt: fromStoredAt,
-          },
-        },
-        data: {
-          quantity: { decrement: quantity },
-        },
-      })
-    }
-
-    // Increment (or create) the destination balance
-    await tx.inventoryBalance.upsert({
+  // If there's a fromStatus, we need to decrement the source balance
+  if (fromStatus && fromStoredAt) {
+    const sourceBalance = await tx.inventoryBalance.findUnique({
       where: {
         itemTypeId_sizeOptionId_itemStatus_storedAt: {
           itemTypeId,
           sizeOptionId,
-          itemStatus: toStatus,
-          storedAt: toStoredAt,
+          itemStatus: fromStatus,
+          storedAt: fromStoredAt,
         },
       },
-      update: {
-        quantity: { increment: quantity },
+    })
+
+    const currentQuantity = sourceBalance?.quantity ?? 0
+
+    if (!validateBalanceUpdate(currentQuantity, quantity)) {
+      return {
+        success: false as const,
+        error: {
+          type: 'balance_underflow' as const,
+          itemTypeId,
+          sizeOptionId,
+          currentQuantity,
+          requestedQuantity: quantity,
+        },
+      }
+    }
+
+    // Decrement the source balance
+    await tx.inventoryBalance.update({
+      where: {
+        itemTypeId_sizeOptionId_itemStatus_storedAt: {
+          itemTypeId,
+          sizeOptionId,
+          itemStatus: fromStatus,
+          storedAt: fromStoredAt,
+        },
       },
-      create: {
+      data: {
+        quantity: { decrement: quantity },
+      },
+    })
+  }
+
+  // Increment (or create) the destination balance
+  await tx.inventoryBalance.upsert({
+    where: {
+      itemTypeId_sizeOptionId_itemStatus_storedAt: {
         itemTypeId,
         sizeOptionId,
         itemStatus: toStatus,
         storedAt: toStoredAt,
-        quantity,
       },
-    })
-
-    return { success: true as const }
+    },
+    update: {
+      quantity: { increment: quantity },
+    },
+    create: {
+      itemTypeId,
+      sizeOptionId,
+      itemStatus: toStatus,
+      storedAt: toStoredAt,
+      quantity,
+    },
   })
+
+  return { success: true as const }
 }

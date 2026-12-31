@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireRole } from '@/lib/auth/roles'
+import { getRequestActor, requestedSchoolScope } from '@/lib/auth/request-context'
 import { prisma } from '@/lib/prisma/client'
 import { getUniformImageUrl } from '@/lib/inventory/uniformImageUrl'
 
@@ -10,8 +11,8 @@ import { getUniformImageUrl } from '@/lib/inventory/uniformImageUrl'
  * Requirements: 8.5
  */
 export async function GET(request: NextRequest) {
-  const role = request.headers.get('x-user-role')
-  if (!requireRole(role, 'PsgVolunteer')) {
+  const actor = getRequestActor(request)
+  if (!actor || !requireRole(actor.role, 'PsgVolunteer')) {
     return NextResponse.json(
       { error: 'forbidden', message: 'PsgVolunteer access required' },
       { status: 403 }
@@ -19,9 +20,22 @@ export async function GET(request: NextRequest) {
   }
 
   const { searchParams } = new URL(request.url)
-  const schoolId = searchParams.get('schoolId')
-    ? parseInt(searchParams.get('schoolId')!, 10)
-    : undefined
+  const schoolIdParam = searchParams.get('schoolId')
+  const requestedSchoolId = schoolIdParam ? Number(schoolIdParam) : undefined
+  if (schoolIdParam && (!Number.isSafeInteger(requestedSchoolId) || requestedSchoolId! < 1)) {
+    return NextResponse.json(
+      { error: 'validation_error', message: 'schoolId must be a positive integer' },
+      { status: 400 }
+    )
+  }
+  const scope = requestedSchoolScope(actor, requestedSchoolId)
+  if (!scope.allowed) {
+    return NextResponse.json(
+      { error: 'forbidden', message: 'You can only access inventory for your assigned school' },
+      { status: 403 }
+    )
+  }
+  const schoolId = scope.schoolId
   const itemStatus = searchParams.get('itemStatus') || undefined
   const storedAt = searchParams.get('storedAt') || undefined
 
@@ -30,7 +44,7 @@ export async function GET(request: NextRequest) {
     quantity: { gt: 0 },
   }
 
-  if (schoolId) {
+  if (schoolId !== undefined) {
     where.itemType = { schoolId }
   }
 
